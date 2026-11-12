@@ -106,18 +106,23 @@ export function filterHiddenMessages(chat) {
 }
 
 /**
- * Prompt-only view of the main chat using Message Mod Swipe's bubble resolver.
- * Resolve before regex processing, ranges, and swipe comparisons. Keep source
- * messages untouched; context tracking still captures their original identities.
+ * Resolve Message Mod Swipe text only when a message is selected for a prompt.
+ * Cache only comparison messages, which history and swipe context both read.
+ * Ordinary history needs no cache; it is resolved once during prompt building.
+ * The bridge uses the live index to find replies even outside the history range.
  */
-export function getPromptChat(chat) {
+export function createPromptTextResolver(comparisonIndices = []) {
     const resolveUserText = globalThis.swipeLinkedUserEditGetUserText;
-    if (!Array.isArray(chat) || typeof resolveUserText !== 'function') return chat;
-    return chat.map((message, index) => {
-        if (!message?.is_user || message.is_system) return message;
+    if (typeof resolveUserText !== 'function') return message => message?.mes;
+    const texts = new Map();
+    return (message, index) => {
+        if (!message?.is_user || message.is_system) return message?.mes;
+        if (texts.has(message)) return texts.get(message);
         const text = resolveUserText(message, index);
-        return typeof text === 'string' && text !== message.mes ? { ...message, mes: text } : message;
-    });
+        const resolved = typeof text === 'string' ? text : message.mes;
+        if (comparisonIndices.includes(index)) texts.set(message, resolved);
+        return resolved;
+    };
 }
 
 /**

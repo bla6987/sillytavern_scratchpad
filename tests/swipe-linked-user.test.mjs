@@ -1,7 +1,7 @@
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { regexMock, regex_placement } from './helpers/regex-engine.mjs';
-import { getPromptChat } from '../src/contextSources.js';
+import { createPromptTextResolver } from '../src/contextSources.js';
 import { buildPromptPreview, generateScratchPadResponse, generateSwipe } from '../src/generation.js';
 import { createThread, updateThreadContextSettings } from '../src/storage.js';
 
@@ -27,8 +27,10 @@ function setup(settings = {}, threadSettings = {}) {
     globalThis.SillyTavern = { getContext: () => context };
     globalThis.window = {};
     const resolved = new Map([[context.chat[0], 'LINKED_OLDER']]);
+    const resolutions = [];
     globalThis.swipeLinkedUserEditGetUserText = (message, index) => {
         assert.equal(context.chat[index], message, 'the bridge receives the live message and original index');
+        resolutions.push(index);
         return resolved.get(message) ?? null;
     };
     const thread = createThread('Context', { includeCharacterCard: false, includePersona: false, ...threadSettings });
@@ -37,7 +39,7 @@ function setup(settings = {}, threadSettings = {}) {
         ? args.prompt.map(message => message.content).join('\n')
         : args.messages ? args.messages.map(message => message.content).join('\n') : `${args.systemPrompt}\n${args.prompt}`;
     return {
-        context, calls, thread, resolved, last: () => text(calls.at(-1)),
+        context, calls, thread, resolved, resolutions, last: () => text(calls.at(-1)),
         async preview() { return (await buildPromptPreview(thread.id, 'Question')).messages.map(m => m.content).join('\n'); },
         async ask() {
             const result = await generateScratchPadResponse('Question', thread.id);
@@ -60,23 +62,89 @@ for (const useStandardGeneration of [true, false]) for (const useMultiMessageFor
     });
 }
 
-test('prompt view falls back without the bridge, retains empty overrides, and leaves hidden messages alone', async () => {
+test('prompt text falls back without the bridge, retains empty overrides, and leaves hidden messages alone', async () => {
     const h = setup();
     const chat = h.context.chat;
     const original = structuredClone(chat);
-    assert.notEqual(getPromptChat(chat)[0], chat[0]);
-    assert.equal(getPromptChat(chat)[1], chat[1]);
+    assert.equal(createPromptTextResolver()(chat[0], 0), 'LINKED_OLDER');
+    assert.equal(createPromptTextResolver()(chat[1], 1), chat[1].mes);
     h.resolved.set(chat[0], '');
-    assert.equal(getPromptChat(chat)[0].mes, '');
+    assert.equal(createPromptTextResolver()(chat[0], 0), '');
     assert.doesNotMatch(await h.preview(), /CANONICAL|LINKED_OLDER/);
     h.resolved.set(chat[0], 'LINKED_OLDER');
     chat[0].is_system = true;
-    assert.equal(getPromptChat(chat)[0], chat[0]);
+    assert.equal(createPromptTextResolver()(chat[0], 0), chat[0].mes);
     delete chat[0].is_system;
     delete globalThis.swipeLinkedUserEditGetUserText;
-    assert.equal(getPromptChat(chat), chat);
+    assert.equal(createPromptTextResolver()(chat[0], 0), chat[0].mes);
     assert.match(await h.preview(), /CANONICAL/);
     assert.deepEqual(chat, original);
+});
+
+function useLongChat(h, count = 3000) {
+    h.resolved.clear();
+    h.context.chat = Array.from({ length: count }, (_, index) => {
+        const message = index % 2 === 0
+            ? { is_user: true, name: 'Player', mes: `CANONICAL_${index}`, swipe_id: 0, swipes: [`CANONICAL_${index}`, `USER_ALTERNATIVE_${index}`] }
+            : { is_user: false, name: 'Bot', mes: `AI_${index}`, swipe_id: 0, swipes: [`AI_${index}`, `AI_ALTERNATIVE_${index}`] };
+        if (message.is_user) h.resolved.set(message, `LINKED_${index}`);
+        return message;
+    });
+}
+
+test('a limited history resolves only included user turns in a long chat', async () => {
+    const h = setup({ chatHistoryLimit: 10 });
+    useLongChat(h);
+    const original = structuredClone(h.context.chat);
+    const expected = [2990, 2992, 2994, 2996, 2998];
+    const preview = await h.preview();
+    assert.deepEqual(h.resolutions, expected);
+    assert.match(preview, /\[Message #2990 \| Player\]\nLINKED_2990/);
+    assert.doesNotMatch(preview, /LINKED_2988|CANONICAL_/);
+    assert.deepEqual(h.context.chat, original);
+    h.resolutions.length = 0;
+    await h.ask();
+    assert.deepEqual(h.resolutions, expected, 'generation has the same bounded resolution as preview');
+    assert.match(h.last(), /\[Message #2998 \| Player\]\nLINKED_2998/);
+});
+
+test('an explicit middle range resolves only its users with their original indexes and regex depths', async () => {
+    const h = setup({}, { chatHistoryRangeMode: 'between', chatHistoryRangeStart: 1001, chatHistoryRangeEnd: 1003 });
+    useLongChat(h);
+    regexMock.process = (text, _placement, { depth }) => `${depth}:${text}`;
+    const preview = await h.preview();
+    assert.deepEqual(h.resolutions, [1000, 1002]);
+    assert.match(preview, /\[Message #1000 \| Player\]\n1999:LINKED_1000/);
+    assert.match(preview, /\[Message #1002 \| Player\]\n1997:LINKED_1002/);
+    assert.doesNotMatch(preview, /CANONICAL_|LINKED_998|LINKED_1004/);
+});
+
+test('requested swipe context adds only its out-of-range user and reuses its resolved text', async () => {
+    const h = setup({}, { swipeContextMode: 'both', chatHistoryRangeMode: 'start_to', chatHistoryRangeEnd: 1 });
+    useLongChat(h);
+    const preview = await h.preview();
+    assert.deepEqual(h.resolutions, [0, 2998], 'the latest user is resolved once across history and comparisons');
+    assert.match(preview, /\[Message #0 \| Player\]\nLINKED_0/);
+    assert.match(preview, /\[Message #2998 \| Player\]\nLINKED_2998/);
+    assert.match(preview, /Swipe 1 \(currently selected\): see Message #2998/);
+    assert.match(preview, /Swipe 2:\nUSER_ALTERNATIVE_2998/);
+    assert.doesNotMatch(preview, /CANONICAL_|LINKED_2996/);
+});
+
+test('the text cache is local to one prompt and does not change stored messages', () => {
+    const h = setup();
+    const message = h.context.chat[0];
+    const read = createPromptTextResolver([0]);
+    assert.equal(read(message, 0), 'LINKED_OLDER');
+    h.resolved.set(message, 'NEW_SELECTION');
+    assert.equal(read(message, 0), 'LINKED_OLDER', 'one prompt uses one consistent selection');
+    assert.deepEqual(h.resolutions, [0]);
+    assert.equal(createPromptTextResolver()(message, 0), 'NEW_SELECTION', 'a new prompt gets a fresh selection');
+    const readHistory = createPromptTextResolver();
+    assert.equal(readHistory(message, 0), 'NEW_SELECTION');
+    h.resolved.set(message, 'LATER_SELECTION');
+    assert.equal(readHistory(message, 0), 'LATER_SELECTION', 'ordinary history has no retained text cache');
+    assert.equal(message.mes, 'CANONICAL');
 });
 
 test('history ranges still resolve a linked turn from replies outside the range and apply full-chat regex depth', async () => {

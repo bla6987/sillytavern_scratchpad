@@ -84,3 +84,26 @@ test('every quoted swipe and invalid-index fallback is processed without changin
     assert.equal(seen.length, 3);
     assert.deepEqual(msg, original);
 });
+
+test('a supplied selected text keeps source identity for regex processing and invalid-index fallback', () => {
+    const msg = message(true, ['STORED_SELECTED', 'ALTERNATIVE']);
+    const original = structuredClone(msg);
+    const options = { getSelectedText: (source, index) => {
+        assert.equal(source, msg);
+        assert.equal(index, 0);
+        return 'LINKED_SELECTED';
+    } };
+    const process = (text, source) => {
+        assert.equal(source, msg, 'regex depth uses the live source message');
+        return `processed:${text}`;
+    };
+    const selected = buildSwipeContext([msg], 'user', process, options);
+    assert.match(selected, /Swipe 1 \(currently selected\):\nprocessed:LINKED_SELECTED/);
+    assert.match(selected, /Swipe 2:\nprocessed:ALTERNATIVE/);
+    assert.doesNotMatch(selected, /STORED_SELECTED/);
+    assert.deepEqual(msg, original);
+    msg.swipe_id = 9;
+    const fallback = buildSwipeContext([msg], 'user', process, options);
+    assert.match(fallback, /Swipe 1:\nprocessed:STORED_SELECTED/);
+    assert.match(fallback, /swipe number unavailable\):\nprocessed:LINKED_SELECTED/);
+});

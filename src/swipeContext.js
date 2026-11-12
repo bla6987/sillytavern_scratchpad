@@ -11,7 +11,7 @@ export function getSwipeMessageIndices(chat, mode = 'none') {
 }
 
 /** Read main-chat swipe alternatives, processing each version before quoting it. */
-export function buildSwipeContext(chat, mode = 'none', processText = text => text, { selectedInHistory = false } = {}) {
+export function buildSwipeContext(chat, mode = 'none', processText = text => text, { selectedInHistory = false, getSelectedText = message => message.mes } = {}) {
     const roles = mode === 'both' ? ['user', 'assistant']
         : mode === 'user' || mode === 'assistant' ? [mode] : [];
     if (!roles.length) return '';
@@ -29,13 +29,14 @@ export function buildSwipeContext(chat, mode = 'none', processText = text => tex
         if (messageIndex < 0) return `Latest ${label} message: unavailable.`;
 
         const message = chat[messageIndex];
+        const selectedText = getSelectedText(message, messageIndex);
         const swipes = Array.isArray(message.swipes) ? message.swipes.slice() : [];
         const requestedIndex = message.swipe_id ?? 0;
         const selectedIndex = Number.isInteger(requestedIndex) && requestedIndex >= 0 && requestedIndex < swipes.length
             ? requestedIndex : null;
         // The displayed text can be newer than the stored selected swipe after edits.
-        if (selectedIndex !== null && typeof message.mes === 'string') {
-            swipes[selectedIndex] = message.mes;
+        if (selectedIndex !== null && typeof selectedText === 'string') {
+            swipes[selectedIndex] = selectedText;
         }
         const formatText = text => {
             const processed = processText(text, message);
@@ -49,10 +50,10 @@ export function buildSwipeContext(chat, mode = 'none', processText = text => tex
         const heading = `Latest ${label} message (#${messageIndex}, ${message.name || label})`;
         if (alternatives.length < 2) return `${heading}: no alternate swipes available.`;
 
-        if (selectedIndex === null && typeof message.mes === 'string' && message.mes.trim()) {
+        if (selectedIndex === null && typeof selectedText === 'string' && selectedText.trim()) {
             alternatives.push(selectedInHistory
                 ? `Current displayed message (swipe number unavailable): see Message #${messageIndex} in the current chat history.`
-                : `Current displayed message (swipe number unavailable):\n${formatText(message.mes)}`);
+                : `Current displayed message (swipe number unavailable):\n${formatText(selectedText)}`);
         }
         return `${heading}:\n\n${alternatives.join('\n\n')}`;
     });

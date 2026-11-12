@@ -13,7 +13,7 @@ import { appendAuthorsNoteToMessages, appendAuthorsNoteToPromptParts } from './a
 import { buildSwipeContext, getSwipeMessageIndices } from './swipeContext.js';
 import { chatScope, captureChatContext, fingerprintChatMessage, previousContext, contextChangeNotice, prepareContextSnapshot, recordSuccessfulContext, CONTEXT_REFERENCE_INSTRUCTION } from './contextTracking.js';
 import { createPromptRegexProcessor } from './promptRegex.js';
-import { buildCharacterCardsContext, buildPersonaContext, buildWorldInfoContext, filterHiddenMessages, formatChatHistory, getLatestSummary, getUserName, getPromptChat } from './contextSources.js';
+import { buildCharacterCardsContext, buildPersonaContext, buildWorldInfoContext, filterHiddenMessages, formatChatHistory, getLatestSummary, getUserName, createPromptTextResolver } from './contextSources.js';
 import { isDebugThread } from './threadModes.js';
 import { buildDebugSnapshot, DEBUG_SYSTEM_PROMPT } from './debugContext.js';
 import { readDebugRuntime } from './debugRuntime.js';
@@ -1020,6 +1020,7 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
     // Fixed thread purpose takes precedence over every story-context toggle.
     if (isDebugThread(thread)) return buildDebugPrompt(userQuestion, thread, isFirstMessage, profileId);
     const context = SillyTavern.getContext();
+    const { chat } = context;
     const globalSettings = getSettings();
 
     // Use thread's context settings, falling back to defaults for missing values
@@ -1033,7 +1034,6 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
         oocSystemPrompt: globalSettings.oocSystemPrompt,
         chatHistoryLimit: globalSettings.chatHistoryLimit
     };
-    const chat = settings.characterCardOnly ? context.chat : getPromptChat(context.chat);
 
     // OOC system instruction
     let systemPrompt = settings.oocSystemPrompt;
@@ -1062,9 +1062,10 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
     const selectedSources = settings.characterCardOnly ? [] : selectChatHistory(chat, settings);
     const selectedNumbers = new Set(selectedSources.map(message => chat.indexOf(message)));
     requiredIndices.forEach(index => selectedNumbers.add(index));
+    const getMessageText = createPromptTextResolver(requiredIndices);
     const selectedChat = await Promise.all([...selectedNumbers].sort((a, b) => a - b).map(async number => {
         const message = chat[number];
-        const processed = { ...message, name: message.name ? resolveText(message.name) : message.name, mes: processChatText(message.mes, message), scratchPadMessageNumber: number, scratchPadRequired: requiredIndices.includes(number) };
+        const processed = { ...message, name: message.name ? resolveText(message.name) : message.name, mes: processChatText(getMessageText(message, number), message), scratchPadMessageNumber: number, scratchPadRequired: requiredIndices.includes(number) };
         processed.scratchPadContextEntry = { id: capture.identities[number], number, hash: await fingerprintChatMessage(processed, getUserName(context)) };
         return processed;
     }));
@@ -1074,7 +1075,7 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
     const initialChatCount = selectedChat.length;
     const initialThreadCount = scratchpadMessages.length;
     // Keep requested alternatives intact even when older history is trimmed.
-    const swipeContext = settings.characterCardOnly ? '' : buildSwipeContext(chat, settings.swipeContextMode, processChatText, { selectedInHistory: true });
+    const swipeContext = settings.characterCardOnly ? '' : buildSwipeContext(chat, settings.swipeContextMode, processChatText, { selectedInHistory: true, getSelectedText: getMessageText });
     const userName = getUserName(context);
     const tokenBudget = getPromptTokenBudget(context, profileId);
 
