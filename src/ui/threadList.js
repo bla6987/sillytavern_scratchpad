@@ -250,6 +250,7 @@ function renderThreadContent(listContainer, searchMeta, query = '') {
 
     if (trimmedQuery) {
         if (currentSearchMode === 'semantic' && isSemanticSearchEnabled()) {
+            searchIndexCache.clear();
             renderSemanticResults(listContainer, searchMeta, trimmedQuery, requestId);
         } else {
             renderSearchResults(listContainer, searchMeta, trimmedQuery);
@@ -257,6 +258,9 @@ function renderThreadContent(listContainer, searchMeta, query = '') {
         return;
     }
 
+    // Input reaches this path after the cancellable debounce. Keep the derived
+    // lowercase index warm while typing, but release it when browsing resumes.
+    searchIndexCache.clear();
     searchMeta.textContent = '';
 
     const threads = getThreadsForCurrentBranch();
