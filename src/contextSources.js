@@ -106,6 +106,21 @@ export function filterHiddenMessages(chat) {
 }
 
 /**
+ * Prompt-only view of the main chat using Message Mod Swipe's bubble resolver.
+ * Resolve before regex processing, ranges, and swipe comparisons. Keep source
+ * messages untouched; context tracking still captures their original identities.
+ */
+export function getPromptChat(chat) {
+    const resolveUserText = globalThis.swipeLinkedUserEditGetUserText;
+    if (!Array.isArray(chat) || typeof resolveUserText !== 'function') return chat;
+    return chat.map((message, index) => {
+        if (!message?.is_user || message.is_system) return message;
+        const text = resolveUserText(message, index);
+        return typeof text === 'string' && text !== message.mes ? { ...message, mes: text } : message;
+    });
+}
+
+/**
  * Format main-chat messages for the prompt, labelling each with the speaker
  * @param {Array} chat Chat messages
  * @param {string} [userName] Fallback name for user messages without one

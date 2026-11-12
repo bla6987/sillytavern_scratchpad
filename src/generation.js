@@ -13,7 +13,7 @@ import { appendAuthorsNoteToMessages, appendAuthorsNoteToPromptParts } from './a
 import { buildSwipeContext, getSwipeMessageIndices } from './swipeContext.js';
 import { chatScope, captureChatContext, fingerprintChatMessage, previousContext, contextChangeNotice, prepareContextSnapshot, recordSuccessfulContext, CONTEXT_REFERENCE_INSTRUCTION } from './contextTracking.js';
 import { createPromptRegexProcessor } from './promptRegex.js';
-import { buildCharacterCardsContext, buildPersonaContext, buildWorldInfoContext, filterHiddenMessages, formatChatHistory, getLatestSummary, getUserName } from './contextSources.js';
+import { buildCharacterCardsContext, buildPersonaContext, buildWorldInfoContext, filterHiddenMessages, formatChatHistory, getLatestSummary, getUserName, getPromptChat } from './contextSources.js';
 import { isDebugThread } from './threadModes.js';
 import { buildDebugSnapshot, DEBUG_SYSTEM_PROMPT } from './debugContext.js';
 import { readDebugRuntime } from './debugRuntime.js';
@@ -1020,7 +1020,6 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
     // Fixed thread purpose takes precedence over every story-context toggle.
     if (isDebugThread(thread)) return buildDebugPrompt(userQuestion, thread, isFirstMessage, profileId);
     const context = SillyTavern.getContext();
-    const { chat } = context;
     const globalSettings = getSettings();
 
     // Use thread's context settings, falling back to defaults for missing values
@@ -1034,6 +1033,7 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
         oocSystemPrompt: globalSettings.oocSystemPrompt,
         chatHistoryLimit: globalSettings.chatHistoryLimit
     };
+    const chat = settings.characterCardOnly ? context.chat : getPromptChat(context.chat);
 
     // OOC system instruction
     let systemPrompt = settings.oocSystemPrompt;
