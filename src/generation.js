@@ -4,7 +4,7 @@
  */
 
 import { getSettings, isGlobalApiProfileForced } from './settings.js';
-import { getThreads, getThread, updateThread, addMessage, updateMessage, getMessage, saveMetadata, DEFAULT_CONTEXT_SETTINGS, getThreadContextSettings, ensureSwipeFields, addSwipe, setActiveSwipe, deleteSwipe, syncSwipeToMessage, getTimestamp } from './storage.js';
+import { getThreads, getThread, updateThread, addMessage, updateMessage, getMessage, saveMetadata, saveMetadataInBackground, DEFAULT_CONTEXT_SETTINGS, getThreadContextSettings, ensureSwipeFields, addSwipe, setActiveSwipe, deleteSwipe, syncSwipeToMessage, getTimestamp } from './storage.js';
 import { getConnectionProfile, getConnectionProfileApiMap, resolveConnectionProfileId } from './connectionProfiles.js';
 import { parseThinkingFromText, extractReasoningFromResult, mergeReasoningCandidates, createHiddenReasoningCandidate, createReasoningMeta, REASONING_SOURCE, REASONING_STATE } from './reasoning.js';
 import { isStreamingSupported, streamGeneration, buildStreamReasoning, hasChatCompletionService, requestChatCompletion } from './streaming.js';
@@ -747,50 +747,78 @@ async function callStandardGeneration({ systemPrompt = '', prompt = '', messages
     }
 }
 
-async function runGenerationForThread({ threadId, promptData, onStream = null, useStandardGeneration = false, profileResolution = null, generationInfo = null }) {
-    const generationId = `sp-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    if (activeGenerationId) throw new Error('A Scratch Pad request is already running.');
-    activeGenerationId = generationId;
-    const controller = new AbortController();
-    activeAbortController = controller;
+/**
+ * Own a request's cancellation from the moment it is sent, so Cancel also works
+ * while the chat is saving and the prompt is being built.
+ * @param {Function} run Receives the request; its result is returned
+ * @returns {Promise<Object>} The result, or a cancelled result if run was stopped
+ */
+async function withCancellableRequest(run) {
+    const request = { controller: new AbortController() };
+    // If another request is running, this one fails when it reaches the provider
+    activeRequest ??= request;
+    try {
+        return await run(request);
+    } catch (error) {
+        if (request.controller.signal.aborted) return { success: false, cancelled: true };
+        throw error;
+    } finally {
+        releaseRequest(request);
+    }
+}
+
+function releaseRequest(request) {
+    if (activeRequest === request) activeRequest = null;
+}
+
+async function runGenerationForThread({ threadId, promptData, onStream = null, useStandardGeneration = false, profileResolution = null, generationInfo = null, request = { controller: new AbortController() } }) {
+    if (activeRequest && activeRequest !== request) throw new Error('A Scratch Pad request is already running.');
+    activeRequest = request;
+    const { signal } = request.controller;
 
     try {
         const resolution = profileResolution || getEffectiveProfileResolutionForThread(threadId);
         const resolvedGenerationInfo = normalizeGenerationInfo(generationInfo) || getGenerationInfoForResolution(resolution);
         warnProfileFallback(resolution);
 
-        const onToken = onStream ? (partialText) => onStream(partialText, false) : undefined;
-        const result = resolution.profileId
-            ? await callConnectionProfileGeneration({
-                profileId: resolution.profileId,
-                systemPrompt: promptData.systemPrompt,
-                prompt: promptData.prompt,
-                messages: promptData.messages,
-                onToken,
-                debug: promptData.debug === true,
-                signal: controller.signal,
-            })
-            : useStandardGeneration && !promptData.debug
-                ? await callStandardGeneration({ ...promptData, signal: controller.signal })
-                : await callGeneration({
+        // A transport that is slow to stop must not keep streaming after Cancel
+        const onToken = onStream ? (partialText) => { if (!signal.aborted) onStream(partialText, false); } : undefined;
+        const send = () => {
+            if (resolution.profileId) {
+                return callConnectionProfileGeneration({
+                    profileId: resolution.profileId,
                     systemPrompt: promptData.systemPrompt,
                     prompt: promptData.prompt,
                     messages: promptData.messages,
                     onToken,
                     debug: promptData.debug === true,
-                    signal: controller.signal,
+                    signal,
                 });
+            }
+            if (useStandardGeneration && !promptData.debug) {
+                return callStandardGeneration({ ...promptData, signal });
+            }
+            return callGeneration({
+                systemPrompt: promptData.systemPrompt,
+                prompt: promptData.prompt,
+                messages: promptData.messages,
+                onToken,
+                debug: promptData.debug === true,
+                signal,
+            });
+        };
+        const result = await awaitWithSignal(send, signal);
 
-        throwIfAborted(controller.signal);
+        throwIfAborted(signal);
         if (onStream) onStream(result.text, true);
         result.generationInfo = resolvedGenerationInfo;
         return result;
     } catch (error) {
-        throwIfAborted(controller.signal);
+        throwIfAborted(signal);
         throw error;
     } finally {
-        if (activeGenerationId === generationId) activeGenerationId = null;
-        if (activeAbortController === controller) activeAbortController = null;
+        // The reply is settled: Cancel must not discard it while it is saved
+        releaseRequest(request);
     }
 }
 
@@ -855,7 +883,21 @@ function speakGeneratedResponse(text, originatingScope, options = {}) {
     void autoSpeakText(text);
 }
 
+/** Drop a cancelled reply now and save later: a save rewrites the whole chat file. */
+function discardCancelledReply(threadId, messageId) {
+    const messages = getThread(threadId)?.messages;
+    const index = messages?.findIndex(message => message.id === messageId) ?? -1;
+    if (index === -1) return;
+    messages.splice(index, 1);
+    saveMetadataInBackground();
+}
+
 async function generateNoContextResponse(userPrompt, threadId, onStream = null, systemPrompt = '', options = {}) {
+    return await withCancellableRequest(request =>
+        requestNoContextResponse(userPrompt, threadId, onStream, systemPrompt, options, request));
+}
+
+async function requestNoContextResponse(userPrompt, threadId, onStream, systemPrompt, options, request) {
     const context = SillyTavern.getContext();
     const originatingScope = chatScope(context);
 
@@ -887,7 +929,7 @@ async function generateNoContextResponse(userPrompt, threadId, onStream = null, 
     pendingGenerationMessageIds.add(assistantMessage.id);
     let genFinished = null;
     try {
-        await saveMetadata();
+        await awaitWithSignal(saveMetadata, request.controller.signal);
         const globalSettings = getSettings();
         const result = await runGenerationForThread({
             threadId,
@@ -896,6 +938,7 @@ async function generateNoContextResponse(userPrompt, threadId, onStream = null, 
             useStandardGeneration: globalSettings.useStandardGeneration,
             profileResolution,
             generationInfo,
+            request,
         });
         const resultGenerationInfo = result.generationInfo || generationInfo;
 
@@ -931,14 +974,7 @@ async function generateNoContextResponse(userPrompt, threadId, onStream = null, 
         genFinished = genFinished || new Date().toISOString();
         // Check if this was a cancellation
         if (isAbortError(error)) {
-            const thread = getThread(threadId);
-            if (thread) {
-                const msgIndex = thread.messages.findIndex(m => m.id === assistantMessage.id);
-                if (msgIndex !== -1) {
-                    thread.messages.splice(msgIndex, 1);
-                }
-            }
-            await saveMetadata();
+            discardCancelledReply(threadId, assistantMessage.id);
             return { success: false, cancelled: true };
         }
 
@@ -1234,9 +1270,8 @@ export async function buildPromptPreview(threadId, question, contextSettings = n
     };
 }
 
-// Track active generation for streaming token identification
-let activeGenerationId = null;
-let activeAbortController = null;
+// The request Cancel applies to, from send until its reply arrives or fails
+let activeRequest = null;
 // Cover the entire request, including metadata saves and async prompt building.
 // Saved pending messages without an owner in this page cannot finish themselves.
 const pendingGenerationMessageIds = new Set();
@@ -1285,8 +1320,8 @@ export function recoverInterruptedGenerations() {
  * @returns {boolean} True if there was an active generation to cancel
  */
 export function cancelGeneration() {
-    if (!activeGenerationId) return false;
-    activeAbortController?.abort();
+    if (!activeRequest) return false;
+    activeRequest.controller.abort();
     return true;
 }
 
@@ -1295,10 +1330,11 @@ export function cancelGeneration() {
  * @returns {boolean} True if generation is active
  */
 export function isGenerationActive() {
-    return activeGenerationId !== null;
+    return activeRequest !== null;
 }
 
-async function generateAssistantForUserMessage(threadId, userMessage, isFirstMessage, onStream = null, options = {}) {
+async function generateAssistantForUserMessage(threadId, userMessage, isFirstMessage, onStream, options, request) {
+    const { signal } = request.controller;
     const originatingScope = chatScope(SillyTavern.getContext());
     const chatIndexAtQuestion = userMessage.chatMessageIndex ?? (SillyTavern.getContext().chat ? SillyTavern.getContext().chat.length : null);
 
@@ -1318,7 +1354,7 @@ async function generateAssistantForUserMessage(threadId, userMessage, isFirstMes
     pendingGenerationMessageIds.add(assistantMessage.id);
     let genFinished = null;
     try {
-        await saveMetadata();
+        await awaitWithSignal(saveMetadata, signal);
         if (originatingScope && chatScope(SillyTavern.getContext()) !== originatingScope) return { success: false, error: 'Chat changed before generation started.' };
         const currentThread = getThread(threadId);  // Re-fetch to get latest messages
         if (!currentThread) {
@@ -1326,7 +1362,8 @@ async function generateAssistantForUserMessage(threadId, userMessage, isFirstMes
         }
         const promptThread = excludeMessagesFromThread(currentThread, [userMessage.id, assistantMessage.id]);
         const globalSettings = getSettings();
-        const promptData = await buildPrompt(userMessage.content, promptThread, isFirstMessage, profileResolution.profileId);
+        const promptData = await awaitWithSignal(
+            () => buildPrompt(userMessage.content, promptThread, isFirstMessage, profileResolution.profileId), signal);
         if (originatingScope && chatScope(SillyTavern.getContext()) !== originatingScope) return { success: false, error: 'Chat changed before generation started.' };
         const result = await runGenerationForThread({
             threadId,
@@ -1335,6 +1372,7 @@ async function generateAssistantForUserMessage(threadId, userMessage, isFirstMes
             useStandardGeneration: globalSettings.useStandardGeneration,
             profileResolution,
             generationInfo,
+            request,
         });
         const resultGenerationInfo = result.generationInfo || generationInfo;
 
@@ -1379,14 +1417,7 @@ async function generateAssistantForUserMessage(threadId, userMessage, isFirstMes
     } catch (error) {
         genFinished = genFinished || new Date().toISOString();
         if (isAbortError(error)) {
-            const thread = getThread(threadId);
-            if (thread) {
-                const msgIndex = thread.messages.findIndex(m => m.id === assistantMessage.id);
-                if (msgIndex !== -1) {
-                    thread.messages.splice(msgIndex, 1);
-                }
-            }
-            await saveMetadata();
+            discardCancelledReply(threadId, assistantMessage.id);
             return { success: false, cancelled: true };
         }
 
@@ -1419,6 +1450,11 @@ async function generateAssistantForUserMessage(threadId, userMessage, isFirstMes
  * @returns {Promise<Object>} { success, response, thinking, reasoningMeta, error }
  */
 export async function generateScratchPadResponse(userQuestion, threadId, onStream = null, options = {}) {
+    return await withCancellableRequest(request =>
+        requestScratchPadResponse(userQuestion, threadId, onStream, options, request));
+}
+
+async function requestScratchPadResponse(userQuestion, threadId, onStream, options, request) {
     const context = SillyTavern.getContext();
 
     const thread = getThread(threadId);
@@ -1435,7 +1471,7 @@ export async function generateScratchPadResponse(userQuestion, threadId, onStrea
         return { success: false, error: 'Failed to add user message' };
     }
 
-    return await generateAssistantForUserMessage(threadId, userMessage, !thread.titled, onStream, options);
+    return await generateAssistantForUserMessage(threadId, userMessage, !thread.titled, onStream, options, request);
 }
 
 /**
@@ -1474,7 +1510,8 @@ export async function editUserMessageAndRegenerate(threadId, messageId, newConte
     thread.messages.splice(messageIndex + 1);
     thread.updatedAt = editedAt;
 
-    return await generateAssistantForUserMessage(threadId, userMessage, !thread.titled && messageIndex === 0, onStream);
+    return await withCancellableRequest(request => generateAssistantForUserMessage(
+        threadId, userMessage, !thread.titled && messageIndex === 0, onStream, {}, request));
 }
 
 /**
@@ -1500,6 +1537,11 @@ async function buildPromptForSwipe(threadId, messageId, profileId = null) {
  * @returns {Promise<Object>} { success, response, thinking, reasoningMeta, swipeIndex, error, cancelled }
  */
 export async function generateSwipe(threadId, messageId, onStream = null) {
+    return await withCancellableRequest(request => requestSwipe(threadId, messageId, onStream, request));
+}
+
+async function requestSwipe(threadId, messageId, onStream, request) {
+    const { signal } = request.controller;
     const originatingScope = chatScope(SillyTavern.getContext());
     const thread = getThread(threadId);
     if (!thread) return { success: false, error: 'Thread not found' };
@@ -1519,9 +1561,11 @@ export async function generateSwipe(threadId, messageId, onStream = null) {
     if (globalSettings.useStandardGeneration) {
         swipeCtx = getSwipeContext(threadId, messageId);
         if (!swipeCtx) return { success: false, error: 'Could not build prompt for swipe' };
-        promptData = await buildPrompt(swipeCtx.userQuestion, swipeCtx.contextThread, false, profileResolution.profileId);
+        promptData = await awaitWithSignal(
+            () => buildPrompt(swipeCtx.userQuestion, swipeCtx.contextThread, false, profileResolution.profileId), signal);
     } else {
-        promptData = await buildPromptForSwipe(threadId, messageId, profileResolution.profileId);
+        promptData = await awaitWithSignal(
+            () => buildPromptForSwipe(threadId, messageId, profileResolution.profileId), signal);
         if (!promptData) return { success: false, error: 'Could not build prompt for swipe' };
     }
 
@@ -1543,7 +1587,7 @@ export async function generateSwipe(threadId, messageId, onStream = null) {
     pendingGenerationMessageIds.add(message.id);
     let genFinished = null;
     try {
-        await saveMetadata();
+        await awaitWithSignal(saveMetadata, signal);
         if (originatingScope && chatScope(SillyTavern.getContext()) !== originatingScope) return { success: false, error: 'Chat changed before generation started.' };
         const result = await runGenerationForThread({
             threadId,
@@ -1552,6 +1596,7 @@ export async function generateSwipe(threadId, messageId, onStream = null) {
             useStandardGeneration: globalSettings.useStandardGeneration,
             profileResolution,
             generationInfo,
+            request,
         });
         const resultGenerationInfo = result.generationInfo || generationInfo;
 
@@ -1594,7 +1639,7 @@ export async function generateSwipe(threadId, messageId, onStream = null) {
             setActiveSwipe(threadId, messageId, Math.min(previousSwipeId, (message.swipes?.length || 1) - 1));
             message.status = 'complete';
             syncSwipeToMessage(message);
-            await saveMetadata();
+            if (getMessage(threadId, messageId)) saveMetadataInBackground();
             return { success: false, cancelled: true };
         }
 
@@ -1621,6 +1666,10 @@ export async function generateSwipe(threadId, messageId, onStream = null) {
  * @returns {Promise<Object>} { success, response, error }
  */
 export async function retryMessage(threadId, messageId, onStream = null) {
+    return await withCancellableRequest(request => requestRetry(threadId, messageId, onStream, request));
+}
+
+async function requestRetry(threadId, messageId, onStream, request) {
     const thread = getThread(threadId);
     if (!thread) {
         return { success: false, error: 'Thread not found' };
@@ -1640,8 +1689,8 @@ export async function retryMessage(threadId, messageId, onStream = null) {
         deleteSwipe(threadId, message.id, failedIdx);
         message.status = 'complete';
         syncSwipeToMessage(message);
-        await saveMetadata();
-        return await generateSwipe(threadId, message.id, onStream);
+        await awaitWithSignal(saveMetadata, request.controller.signal);
+        return await requestSwipe(threadId, message.id, onStream, request);
     }
 
     // Legacy path: no swipes
@@ -1668,15 +1717,14 @@ export async function retryMessage(threadId, messageId, onStream = null) {
     // Remove the failed message
     thread.messages.splice(messageIndex, 1);
 
-    // Also remove the user message so generateScratchPadResponse can re-add it
+    // Also remove the user message so the new request can re-add it. Nothing may
+    // wait in between, or a cancel there would lose the question.
     if (userMsgIndex !== -1) {
         thread.messages.splice(userMsgIndex, 1);
     }
 
-    await saveMetadata();
-
     // Re-generate
-    return await generateScratchPadResponse(userQuestion, threadId, onStream);
+    return await requestScratchPadResponse(userQuestion, threadId, onStream, {}, request);
 }
 
 /**

@@ -93,12 +93,53 @@ export function getScratchPadData() {
     return chatMetadata[MODULE_NAME] || null;
 }
 
+const savesInFlight = new Set();
+let backgroundSave = null;
+
+async function writeMetadata() {
+    const { saveMetadata: saveMeta } = SillyTavern.getContext();
+    const save = saveMeta();
+    savesInFlight.add(save);
+    try {
+        await save;
+    } finally {
+        savesInFlight.delete(save);
+    }
+}
+
 /**
  * Save the current chat metadata to server
  */
 export async function saveMetadata() {
-    const { saveMetadata: saveMeta } = SillyTavern.getContext();
-    await saveMeta();
+    if (backgroundSave) {
+        // SillyTavern silently drops a save that waits over a second for another
+        // one, so let the background save finish instead of competing with it
+        const data = getScratchPadData();
+        await backgroundSave;
+        if (getScratchPadData() !== data) return; // the chat changed while waiting
+    }
+    await writeMetadata();
+}
+
+/**
+ * Save without making the caller wait, e.g. to clean up after a cancelled reply.
+ * Runs after saves already being written, so SillyTavern can't drop it, and is
+ * skipped if the chat changes first. Later saveMetadata() calls wait for it.
+ */
+export function saveMetadataInBackground() {
+    const data = getScratchPadData();
+    const previous = backgroundSave;
+    const save = (async () => {
+        await previous;
+        await Promise.allSettled([...savesInFlight]);
+        if (!data || getScratchPadData() !== data) return;
+        await writeMetadata();
+    })().catch(error => {
+        console.error('[ScratchPad] Failed to save metadata:', error);
+    }).finally(() => {
+        if (backgroundSave === save) backgroundSave = null;
+    });
+    backgroundSave = save;
 }
 
 /**

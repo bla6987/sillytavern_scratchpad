@@ -166,7 +166,7 @@ Going back to the thread list or reopening the drawer reconnects to a running re
 - If the reply they're waiting on is cancelled or fails, that thread's queued messages are put back into its input instead of being sent, so you can retry or rephrase first. This works even if you're in another thread: the text is waiting in that thread's input, ahead of anything you had typed there, when you open it.
 - The queue lives in memory: it is cleared when you switch chats or reload the page.
 
-Cancelling a Scratch Pad request does not stop the main chat. Provider errors, including errors received partway through a stream, fail the turn and do not automatically send a second request. Use **Retry** after addressing the error. Current SillyTavern Chat Completion and Connection Manager requests use a request-specific abort signal. Older hosts and the emergency `generateRaw` path cannot always abort the provider request; cancellation discards its eventual result without interrupting the main chat.
+**Cancel** takes effect immediately, including while the chat is still saving or the prompt is being built; the chat file is tidied up in the background. Cancelling a Scratch Pad request does not stop the main chat. Provider errors, including errors received partway through a stream, fail the turn and do not automatically send a second request. Use **Retry** after addressing the error. Current SillyTavern Chat Completion and Connection Manager requests use a request-specific abort signal. Older hosts and the emergency `generateRaw` path cannot always abort the provider request; cancellation discards its eventual result without interrupting the main chat.
 
 ### Slash Commands
 

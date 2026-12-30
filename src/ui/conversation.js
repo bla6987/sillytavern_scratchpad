@@ -2305,8 +2305,11 @@ function updateSendButtonMode() {
  * Cancel the active generation from the generating indicator
  */
 function handleCancelGeneration() {
-    cancelGeneration();
-    showToast('Generation cancelled', 'info');
+    if (cancelGeneration()) {
+        showToast('Generation cancelled', 'info');
+    } else {
+        showToast('The reply already arrived and is being saved', 'info');
+    }
 }
 
 /**

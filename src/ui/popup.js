@@ -300,8 +300,11 @@ function createPopupElement() {
         text: 'Cancel',
         className: 'sp-popup-cancel-btn',
         onClick: () => {
-            cancelGeneration();
-            showToast('Generation cancelled', 'info');
+            if (cancelGeneration()) {
+                showToast('Generation cancelled', 'info');
+            } else {
+                showToast('The reply already arrived and is being saved', 'info');
+            }
         }
     });
     cancelBtn.id = 'sp-popup-cancel-btn';

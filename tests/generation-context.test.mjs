@@ -132,7 +132,7 @@ for (const generate of [generateScratchPadResponse, generateGeneralAskResponse, 
         const thread = createThread('Live request');
         const generation = generate('Keep running', thread.id);
         const pendingId = thread.messages.at(-1).id;
-        assert.equal(isGenerationActive(), false, 'request has not reached the API yet');
+        assert.equal(isGenerationActive(), true, 'Cancel owns the request before it reaches the API');
         assert.equal(recoverInterruptedGenerations(), 0, 'initial save is still owned');
         releaseSave();
         await started;
