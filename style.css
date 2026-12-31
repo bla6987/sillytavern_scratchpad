@@ -1819,6 +1819,45 @@ svg.sp-message-model-icon {
     margin-bottom: 0.5rem;
 }
 
+/* Per-thread context size, always visible next to the badges */
+.sp-context-size {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.25rem;
+    min-width: 0;
+    margin-bottom: 0.5rem;
+}
+
+.sp-context-size .text_pole {
+    width: auto;
+    max-width: 100%;
+    margin: 0;
+    padding: 0.2rem 0.4rem;
+    font-size: 0.75rem;
+    color: var(--sp-text-secondary);
+    background: var(--sp-bg-tertiary);
+    border: 1px solid var(--sp-border);
+    border-radius: var(--sp-radius);
+}
+
+.sp-context-size input.text_pole {
+    width: 6.5rem;
+}
+
+.sp-context-size input[hidden] {
+    display: none;
+}
+
+.sp-context-size-set .text_pole {
+    color: var(--sp-accent);
+    border-color: color-mix(in srgb, var(--sp-accent) 40%, var(--sp-border));
+}
+
+.sp-context-size .text_pole:focus-visible {
+    outline: none;
+    border-color: var(--sp-accent);
+}
+
 /* Profile badge in conversation view */
 .sp-profile-badge {
     font-size: 0.75rem;

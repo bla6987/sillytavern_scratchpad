@@ -5,9 +5,9 @@ import { subscribeToViewport } from './viewportSubscription.js';
 
 import { getThread, getThreads, getThreadForCurrentBranch, createThread, updateThread, updateThreadContextSettings, getThreadContextSettings, getMessage, saveMetadata, saveMetadataDebounced, DEFAULT_CONTEXT_SETTINGS, ensureSwipeFields, setActiveSwipe, deleteSwipe, syncSwipeToMessage, deleteThread, restoreThread, forkThread, removeMessages, restoreMessages, getMessageIdsToDelete } from '../storage.js';
 import { isDebugThread } from '../threadModes.js';
-import { generateScratchPadResponse, editUserMessageAndRegenerate, retryMessage, regenerateMessage, generateSwipe, parseThinking, generateThreadTitle, cancelGeneration, isGenerationActive, isGuidedGenerationsInstalled, triggerGuidedSwipe, buildPromptPreview } from '../generation.js';
+import { generateScratchPadResponse, editUserMessageAndRegenerate, retryMessage, regenerateMessage, generateSwipe, parseThinking, generateThreadTitle, cancelGeneration, isGenerationActive, isGuidedGenerationsInstalled, triggerGuidedSwipe, buildPromptPreview, getContextSizeInfo } from '../generation.js';
 import { warmEmbeddings } from '../semanticSearch.js';
-import { formatTimestamp, renderMarkdown, createStreamingRenderer, copyTextToClipboard, createButton, createMenuButton, showPromptDialog, showConfirmDialog, showToast, showUndoToast, createSpinner, debounce, downloadTextFile, formatPromptStats, Icons, playCompletionSound } from './components.js';
+import { formatTimestamp, renderMarkdown, createStreamingRenderer, copyTextToClipboard, createButton, createMenuButton, showPromptDialog, showConfirmDialog, showToast, showUndoToast, createSpinner, debounce, downloadTextFile, formatPromptStats, formatTokenCount, Icons, playCompletionSound } from './components.js';
 import { speakText, isTTSAvailable } from '../tts.js';
 import { getSettings, getCurrentContextSettings, getQuickPrompts, isGlobalApiProfileForced } from '../settings.js';
 import { insertIntoChatInput, appendToAuthorsNote } from '../chatActions.js';
@@ -47,7 +47,12 @@ const THREAD_CONTEXT_TOGGLES = Object.freeze({
     include_world_info: 'includeWorldInfo',
     include_summary: 'includeSummary',
     include_hidden_messages: 'includeHiddenMessages',
+    include_vector_recall: 'includeVectorRecall',
 });
+
+// Per-thread context sizes offered in the header, in tokens
+const CONTEXT_SIZE_CHOICES = Object.freeze([8192, 16384, 32768, 65536, 131072, 200000, 1000000]);
+const MIN_CONTEXT_SIZE = 1024;
 
 /**
  * Start a new generation and return its ID
@@ -425,6 +430,7 @@ function renderContextOptions(container, thread, isNewThread) {
     summaryBadge.id = 'sp-context-summary';
     summaryBadge.textContent = getContextSummaryText(contextSettings);
     badgesRow.appendChild(summaryBadge);
+    badgesRow.appendChild(createContextSizeControl(thread?.id, contextSettings));
 
     // Profile badge showing current profile override
     const profileBadge = document.createElement('div');
@@ -537,6 +543,12 @@ function renderContextOptions(container, thread, isNewThread) {
             <span>Include Hidden Messages</span>
         </label>
 
+        <label class="checkbox_label" for="${idPrefix}include_vector_recall">
+            <input type="checkbox" id="${idPrefix}include_vector_recall" ${contextSettings.includeVectorRecall ? 'checked' : ''}>
+            <span>Recall From Vector Storage</span>
+            <small>Related messages not already sent. Also vectorized lore, with World Info on.</small>
+        </label>
+
         <div class="sp-context-preview-row">
             <button type="button" class="menu_button sp-preview-prompt-btn" id="${idPrefix}preview_prompt">Preview prompt</button>
             <small>Shows exactly what the next question would send, and how many tokens it uses.</small>
@@ -557,9 +569,109 @@ function renderContextOptions(container, thread, isNewThread) {
     const refreshProfiles = () => {
         populateThreadProfileDropdown(isGlobalApiProfileForced() ? null : getContextSettingsFromUI().connectionProfileId, idPrefix);
         updateProfileBadge(idPrefix);
+        updateDefaultContextSizeLabel();
     };
     window.addEventListener(PROFILE_CHANGE_EVENT, refreshProfiles);
     registerCleanup(() => window.removeEventListener(PROFILE_CHANGE_EVENT, refreshProfiles));
+}
+
+/**
+ * Quick control for how many tokens this thread may send. It changes neither
+ * SillyTavern's context size nor the connection profile.
+ * @param {string|undefined} threadId Thread ID, or undefined for a new thread
+ * @param {Object} contextSettings Current context settings
+ * @returns {HTMLElement} Control
+ */
+function createContextSizeControl(threadId, contextSettings) {
+    const current = contextSettings.contextSizeOverride || null;
+    const wrapper = document.createElement('div');
+    wrapper.className = 'sp-context-size';
+    wrapper.classList.toggle('sp-context-size-set', Boolean(current));
+
+    const select = document.createElement('select');
+    select.id = 'sp_thread_context_size';
+    select.className = 'text_pole';
+    select.setAttribute('aria-label', 'Context size for this thread');
+    select.title = 'How much context this thread may send. Applies to this thread only and fills the space with chat history, ignoring the global message limit. Choose a size your model supports.';
+    const addOption = (value, text) => {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = text;
+        select.appendChild(option);
+        return option;
+    };
+    addOption('', getDefaultContextSizeLabel(contextSettings));
+    for (const size of CONTEXT_SIZE_CHOICES) addOption(String(size), `Context: ${formatContextSize(size)}`);
+    addOption('custom', 'Context: custom…');
+
+    const isCustom = current && !CONTEXT_SIZE_CHOICES.includes(current);
+    select.value = isCustom ? 'custom' : String(current ?? '');
+
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.id = 'sp_thread_context_size_custom';
+    input.className = 'text_pole';
+    input.min = String(MIN_CONTEXT_SIZE);
+    input.step = '1';
+    input.placeholder = 'Tokens';
+    input.setAttribute('aria-label', 'Custom context size in tokens');
+    input.value = isCustom ? String(current) : '';
+    input.hidden = !isCustom;
+
+    const save = () => {
+        const contextSizeOverride = readContextSizeControl();
+        wrapper.classList.toggle('sp-context-size-set', Boolean(contextSizeOverride));
+        const { cap } = getContextSizeInfo(getContextSettingsFromUI());
+        if (cap && contextSizeOverride > cap) {
+            showToast(`This API always uses SillyTavern's own context size, so this thread stays at ${formatContextSize(cap)} tokens.`, 'warning');
+        }
+        if (!threadId) return;
+        updateThreadContextSettings(threadId, { contextSizeOverride });
+        saveMetadataDebounced();
+    };
+    select.addEventListener('change', () => {
+        input.hidden = select.value !== 'custom';
+        if (input.hidden) {
+            save();
+            return;
+        }
+        // Start from the size in use, so choosing "custom" changes nothing yet
+        input.value = String(threadId ? getThreadContextSettings(threadId).contextSizeOverride || '' : '');
+        input.focus();
+    });
+    input.addEventListener('change', () => {
+        const value = parseRangeNumber(input.value);
+        if (value && value < MIN_CONTEXT_SIZE) input.value = String(MIN_CONTEXT_SIZE);
+        save();
+    });
+
+    wrapper.append(select, input);
+    return wrapper;
+}
+
+/** The size chosen in the header control, or null for the default. */
+function readContextSizeControl() {
+    const choice = document.getElementById('sp_thread_context_size')?.value;
+    if (!choice) return null;
+    if (choice !== 'custom') return parseRangeNumber(choice);
+    const custom = parseRangeNumber(document.getElementById('sp_thread_context_size_custom')?.value);
+    return custom && Math.max(MIN_CONTEXT_SIZE, custom);
+}
+
+/** Powers of two are shown the way model sizes are usually written: 131072 is 128k. */
+function formatContextSize(size) {
+    if (size >= 1e6) return `${Number((size / 1e6).toFixed(1))}M`;
+    return size % 1024 === 0 ? `${size / 1024}k` : formatTokenCount(size);
+}
+
+function getDefaultContextSizeLabel(contextSettings) {
+    const size = getContextSizeInfo(contextSettings).defaultSize;
+    return size ? `Context: default (${formatContextSize(size)})` : 'Context: default';
+}
+
+function updateDefaultContextSizeLabel() {
+    const option = document.getElementById('sp_thread_context_size')?.options[0];
+    if (option) option.textContent = getDefaultContextSizeLabel(getContextSettingsFromUI());
 }
 
 function renderDebugOptions(container, thread) {
@@ -755,6 +867,7 @@ function bindThreadContextListeners(threadId, isNewThread, idPrefix) {
             updateContextSetting('connectionProfileId', profileId);
             updateContextSetting('connectionProfile', null);
             updateProfileBadge(idPrefix);
+            updateDefaultContextSizeLabel();
         });
     }
 
@@ -880,7 +993,8 @@ function getContextSettingsFromUI() {
         characterCardOnly: charCardOnlyToggle?.checked || false,
         includeCharacterCard: includeCharCardToggle?.checked ?? true,
         includeSystemPrompt: includeSysPromptToggle?.checked || false,
-        includeAuthorsNote: includeAuthorsNoteToggle?.checked || false
+        includeAuthorsNote: includeAuthorsNoteToggle?.checked || false,
+        contextSizeOverride: readContextSizeControl(),
     };
 }
 

@@ -38,6 +38,8 @@ export const DEFAULT_CONTEXT_SETTINGS = Object.freeze({
     includeWorldInfo: false,
     includeSummary: false,
     includeHiddenMessages: false,
+    includeVectorRecall: false,
+    contextSizeOverride: null, // Tokens; null uses the profile's or SillyTavern's context size
     connectionProfileId: null,
     connectionProfile: null
 });

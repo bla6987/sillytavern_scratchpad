@@ -118,7 +118,7 @@ const IMPORT_ENUM_SETTINGS = {
     chatHistoryRangeMode: ['all', 'start_to', 'from_to_end', 'between'],
     swipeContextMode: ['none', 'user', 'assistant', 'both'],
 };
-const IMPORT_RANGE_SETTINGS = ['chatHistoryRangeStart', 'chatHistoryRangeEnd'];
+const IMPORT_POSITIVE_INTEGER_SETTINGS = ['chatHistoryRangeStart', 'chatHistoryRangeEnd', 'contextSizeOverride'];
 const IMPORT_BOOLEAN_SETTINGS = [
     'characterCardOnly',
     'includeCharacterCard',
@@ -128,6 +128,7 @@ const IMPORT_BOOLEAN_SETTINGS = [
     'includeWorldInfo',
     'includeSummary',
     'includeHiddenMessages',
+    'includeVectorRecall',
 ];
 
 /**
@@ -144,7 +145,7 @@ function importContextSettings(settings) {
     for (const [key, values] of Object.entries(IMPORT_ENUM_SETTINGS)) {
         if (values.includes(settings[key])) copy[key] = settings[key];
     }
-    for (const key of IMPORT_RANGE_SETTINGS) {
+    for (const key of IMPORT_POSITIVE_INTEGER_SETTINGS) {
         if (settings[key] === null || (Number.isInteger(settings[key]) && settings[key] > 0)) copy[key] = settings[key];
     }
     for (const key of IMPORT_BOOLEAN_SETTINGS) {

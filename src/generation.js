@@ -14,6 +14,7 @@ import { buildSwipeContext, getSwipeMessageIndices } from './swipeContext.js';
 import { chatScope, captureChatContext, fingerprintChatMessage, previousContext, contextChangeNotice, prepareContextSnapshot, recordSuccessfulContext, CONTEXT_REFERENCE_INSTRUCTION } from './contextTracking.js';
 import { createPromptRegexProcessor } from './promptRegex.js';
 import { buildCharacterCardsContext, buildPersonaContext, buildWorldInfoContext, filterHiddenMessages, formatChatHistory, getLatestSummary, getUserName, createPromptTextResolver } from './contextSources.js';
+import { buildRecallQuery, findRelatedMessages, activateRelatedLore, getRecallLimit } from './vectorRecall.js';
 import { isDebugThread } from './threadModes.js';
 import { buildDebugSnapshot, DEBUG_SYSTEM_PROMPT } from './debugContext.js';
 import { readDebugRuntime } from './debugRuntime.js';
@@ -21,6 +22,7 @@ import { autoSpeakText } from './tts.js';
 import { getStSystemPrompt } from './systemPrompt.js';
 import { filterThreadForCurrentBranch } from './branchHistory.js';
 
+const QUESTION_HEADING = '--- USER QUESTION ---';
 const TITLE_REGEX = /^\*\*Title:\s*(.+?)\*\*\s*/m;
 
 /**
@@ -124,16 +126,15 @@ function buildThreadMessages(messages) {
 }
 
 /**
- * Get the usable prompt budget from SillyTavern's active context settings.
- * Mirrors ST's max prompt budget by subtracting the configured response length.
+ * Context size and response length that apply without a thread override: the
+ * connection profile's preset when one is used, otherwise SillyTavern's own.
  * @param {Object} context SillyTavern context
- * @returns {number|null} Prompt token budget, or null if unavailable
+ * @param {string|null} [profileId] Connection Manager profile ID
+ * @returns {{contextSize: number|null, responseLength: number}}
  */
-function getPromptTokenBudget(context, profileId = null) {
-    const profileBudget = getProfilePromptTokenBudget(context, profileId);
-    if (profileBudget) {
-        return profileBudget;
-    }
+function getContextWindow(context, profileId = null) {
+    const profileWindow = getProfileContextWindow(context, profileId);
+    if (profileWindow) return profileWindow;
 
     const chatSettings = context?.chatCompletionSettings || {};
     const textSettings = context?.textCompletionSettings || {};
@@ -145,12 +146,54 @@ function getPromptTokenBudget(context, profileId = null) {
         ? Number(chatSettings.openai_max_tokens ?? 0)
         : Number(textSettings.amount_gen ?? textSettings.max_length ?? 0);
 
-    if (!Number.isFinite(maxContext) || maxContext <= 0) {
-        return null;
+    return {
+        contextSize: Number.isFinite(maxContext) && maxContext > 0 ? maxContext : null,
+        responseLength: Number.isFinite(responseLength) && responseLength > 0 ? responseLength : 0,
+    };
+}
+
+// These backends are always sent SillyTavern's own context size, so a larger
+// prompt would be cut off by the backend instead of being read.
+const FIXED_CONTEXT_APIS = Object.freeze(['kobold', 'koboldhorde', 'novel']);
+
+/** Largest size a thread override can reach, or null when only the model limits it. */
+function getContextSizeCap(context, profileId) {
+    const isFixed = !profileId && FIXED_CONTEXT_APIS.includes(context?.mainApi);
+    return isFixed ? getContextWindow(context, profileId).contextSize : null;
+}
+
+/**
+ * Get the usable prompt budget: the context size minus the response length.
+ * @param {Object} context SillyTavern context
+ * @param {string|null} [profileId] Connection Manager profile ID
+ * @param {number|null} [contextSizeOverride] The thread's own context size
+ * @returns {number|null} Prompt token budget, or null if unavailable
+ */
+function getPromptTokenBudget(context, profileId = null, contextSizeOverride = null) {
+    const { contextSize, responseLength } = getContextWindow(context, profileId);
+    if (!contextSizeOverride) {
+        return contextSize ? Math.max(1, contextSize - responseLength) : null;
     }
 
-    const reservedResponse = Number.isFinite(responseLength) && responseLength > 0 ? responseLength : 0;
-    return Math.max(1, maxContext - reservedResponse);
+    const size = Math.min(contextSizeOverride, getContextSizeCap(context, profileId) ?? Infinity);
+    if (size <= responseLength) {
+        throw new Error(`This thread's context size (${size} tokens) must be larger than the response length (${responseLength} tokens).`);
+    }
+    return size - responseLength;
+}
+
+/**
+ * Context size a thread uses without an override, and the most an override can reach
+ * @param {Object|null} contextSettings Thread context settings
+ * @returns {{defaultSize: number|null, cap: number|null}} Tokens; null when unknown or not capped
+ */
+export function getContextSizeInfo(contextSettings) {
+    const context = SillyTavern.getContext();
+    const { profileId } = getEffectiveProfileResolution(contextSettings);
+    return {
+        defaultSize: getContextWindow(context, profileId).contextSize,
+        cap: getContextSizeCap(context, profileId),
+    };
 }
 
 function firstFiniteNumber(...values) {
@@ -163,7 +206,7 @@ function firstFiniteNumber(...values) {
     return null;
 }
 
-function getProfilePromptTokenBudget(context, profileId) {
+function getProfileContextWindow(context, profileId) {
     const profile = getConnectionProfile(profileId, context);
     if (!profile) return null;
 
@@ -185,7 +228,7 @@ function getProfilePromptTokenBudget(context, profileId) {
 
     if (!maxContext) return null;
 
-    return Math.max(1, maxContext - (responseLength || 0));
+    return { contextSize: maxContext, responseLength: responseLength || 0 };
 }
 
 /**
@@ -550,7 +593,36 @@ async function reportProfileTokenUsage(inputText, generationResult, profile) {
     }
 }
 
-async function callConnectionProfileGeneration({ profileId, systemPrompt = '', prompt = '', messages: prebuiltMessages = null, onToken, debug = false, signal }) {
+/**
+ * Request fields that give a text completion backend the thread's own context
+ * size. Without them it would cut the prompt down to SillyTavern's setting.
+ * Chat completion requests carry no context size.
+ */
+function getContextSizePayload(contextSize, api) {
+    return contextSize && api === 'textgenerationwebui'
+        ? { truncation_length: contextSize, num_ctx: contextSize }
+        : {};
+}
+
+/** Call generateRaw with the thread's own context size, leaving SillyTavern's setting alone. */
+async function generateRawWithContextSize(context, args, contextSize) {
+    const payload = getContextSizePayload(contextSize, context.mainApi);
+    const event = context.eventTypes?.TEXT_COMPLETION_SETTINGS_READY;
+    if (!Object.keys(payload).length || !event || !context.eventSource) return await context.generateRaw(args);
+
+    // The main chat may send its own request meanwhile; only change ours
+    const applyContextSize = params => {
+        if (String(params?.prompt).includes(QUESTION_HEADING)) Object.assign(params, payload);
+    };
+    context.eventSource.on(event, applyContextSize);
+    try {
+        return await context.generateRaw(args);
+    } finally {
+        context.eventSource.removeListener(event, applyContextSize);
+    }
+}
+
+async function callConnectionProfileGeneration({ profileId, systemPrompt = '', prompt = '', messages: prebuiltMessages = null, onToken, debug = false, contextSize = null, signal }) {
     const context = SillyTavern.getContext();
     const service = context.ConnectionManagerRequestService;
     const profile = getConnectionProfile(profileId, context);
@@ -565,7 +637,7 @@ async function callConnectionProfileGeneration({ profileId, systemPrompt = '', p
         extractData: true, includePreset: true,
         ...(debug ? { includeInstruct: false } : {}),
         stream: Boolean(onToken), signal,
-    });
+    }, getContextSizePayload(contextSize, getConnectionProfileApiMap(profile, context)?.selected));
     throwIfAborted(signal);
     let text = '', reasoning = '';
     if (typeof response === 'function') {
@@ -603,7 +675,7 @@ async function callConnectionProfileGeneration({ profileId, systemPrompt = '', p
  * @param {Function} [options.onToken] Callback for streaming tokens: (accumulatedText, false)
  * @returns {Promise<{text: string, streamReasoning: Object|null, resultReasoning: Object|null}>}
  */
-async function callGeneration({ systemPrompt, prompt, messages: prebuiltMessages, onToken, debug = false, signal }) {
+async function callGeneration({ systemPrompt, prompt, messages: prebuiltMessages, onToken, debug = false, contextSize = null, signal }) {
     const context = SillyTavern.getContext();
     const currentApi = context.mainApi;
     let generationResult;
@@ -637,7 +709,7 @@ async function callGeneration({ systemPrompt, prompt, messages: prebuiltMessages
         } else {
             args = prebuiltMessages ? { prompt: messages } : { systemPrompt, prompt };
         }
-        const text = await awaitWithSignal(() => context.generateRaw(args), signal);
+        const text = await awaitWithSignal(() => generateRawWithContextSize(context, args, contextSize), signal);
         generationResult = { text: text || '', streamReasoning: null, resultReasoning: null };
     }
     throwIfAborted(signal);
@@ -691,7 +763,7 @@ async function callGeneration({ systemPrompt, prompt, messages: prebuiltMessages
  * @param {Array} [options.messages] Pre-built messages array (multi-message format)
  * @returns {Promise<{text: string, streamReasoning: null, resultReasoning: null}>}
  */
-async function callStandardGeneration({ systemPrompt = '', prompt = '', messages: prebuiltMessages = null, signal }) {
+async function callStandardGeneration({ systemPrompt = '', prompt = '', messages: prebuiltMessages = null, contextSize = null, signal }) {
     const context = SillyTavern.getContext();
     const startedAt = Date.now();
 
@@ -710,9 +782,9 @@ async function callStandardGeneration({ systemPrompt = '', prompt = '', messages
     try {
         let text;
         if (prebuiltMessages) {
-            text = await awaitWithSignal(() => context.generateRaw({ prompt: buildMessages() }), signal);
+            text = await awaitWithSignal(() => generateRawWithContextSize(context, { prompt: buildMessages() }, contextSize), signal);
         } else {
-            text = await awaitWithSignal(() => context.generateRaw({ systemPrompt, prompt }), signal);
+            text = await awaitWithSignal(() => generateRawWithContextSize(context, { systemPrompt, prompt }, contextSize), signal);
         }
 
         // Report token usage (approximate, mirrors the custom generation path)
@@ -792,6 +864,7 @@ async function runGenerationForThread({ threadId, promptData, onStream = null, u
                     messages: promptData.messages,
                     onToken,
                     debug: promptData.debug === true,
+                    contextSize: promptData.contextSize,
                     signal,
                 });
             }
@@ -804,6 +877,7 @@ async function runGenerationForThread({ threadId, promptData, onStream = null, u
                 messages: promptData.messages,
                 onToken,
                 debug: promptData.debug === true,
+                contextSize: promptData.contextSize,
                 signal,
             });
         };
@@ -872,6 +946,8 @@ function excludeMessagesFromThread(thread, messageIds) {
         messages: (thread?.messages || []).filter(message => !excluded.has(message.id)),
     };
 }
+
+const RECALL_NOTE = 'Other messages from this roleplay that may relate to the question. They are not consecutive; use the message numbers to place them. Entries marked as a summary are condensed.';
 
 export const GENERAL_ASK_SYSTEM_PROMPT = 'You are a helpful general-purpose AI assistant. Answer the user directly and do not rely on any prior chat context.';
 
@@ -1068,7 +1144,8 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
     const settings = {
         ...contextSettings,
         oocSystemPrompt: globalSettings.oocSystemPrompt,
-        chatHistoryLimit: globalSettings.chatHistoryLimit
+        // A thread with its own context size fills that instead
+        chatHistoryLimit: contextSettings.contextSizeOverride ? 0 : globalSettings.chatHistoryLimit
     };
 
     // OOC system instruction
@@ -1099,12 +1176,13 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
     const selectedNumbers = new Set(selectedSources.map(message => chat.indexOf(message)));
     requiredIndices.forEach(index => selectedNumbers.add(index));
     const getMessageText = createPromptTextResolver(requiredIndices);
-    const selectedChat = await Promise.all([...selectedNumbers].sort((a, b) => a - b).map(async number => {
+    const prepareMessage = async number => {
         const message = chat[number];
         const processed = { ...message, name: message.name ? resolveText(message.name) : message.name, mes: processChatText(getMessageText(message, number), message), scratchPadMessageNumber: number, scratchPadRequired: requiredIndices.includes(number) };
         processed.scratchPadContextEntry = { id: capture.identities[number], number, hash: await fingerprintChatMessage(processed, getUserName(context)) };
         return processed;
-    }));
+    };
+    const selectedChat = await Promise.all([...selectedNumbers].sort((a, b) => a - b).map(prepareMessage));
     const scratchpadMessages = (!settings.characterCardOnly && thread && thread.messages && thread.messages.length > 0)
         ? thread.messages.filter(isCompleteThreadMessage).slice()
         : [];
@@ -1113,7 +1191,7 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
     // Keep requested alternatives intact even when older history is trimmed.
     const swipeContext = settings.characterCardOnly ? '' : buildSwipeContext(chat, settings.swipeContextMode, processChatText, { selectedInHistory: true, getSelectedText: getMessageText });
     const userName = getUserName(context);
-    const tokenBudget = getPromptTokenBudget(context, profileId);
+    const tokenBudget = getPromptTokenBudget(context, profileId, settings.contextSizeOverride);
 
     // Context that doesn't shrink when the prompt is trimmed to fit
     const stSystemPrompt = settings.includeSystemPrompt ? await getStSystemPrompt(context) : '';
@@ -1123,8 +1201,23 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
     const personaContext = settings.includePersona ? buildPersonaContext(context) : '';
     const authorsNote = settings.includeAuthorsNote ? getAuthorsNote() : '';
     const summaryContext = (settings.includeSummary && !settings.characterCardOnly) ? getLatestSummary(chat) : '';
+    const recallQuery = settings.includeVectorRecall && !settings.characterCardOnly
+        ? buildRecallQuery(context.substituteParams?.(userQuestion) ?? userQuestion, scratchpadMessages)
+        : '';
+    const recall = { messages: 0, loreEntries: 0, error: null };
+    const noteRecallError = error => {
+        console.warn('[ScratchPad] Vector recall failed:', error);
+        recall.error = error?.message || String(error);
+    };
     let worldInfoContext = '';
     if (settings.includeWorldInfo) {
+        if (recallQuery && typeof context.getWorldInfoPrompt === 'function') {
+            try {
+                recall.loreEntries = await activateRelatedLore(context, recallQuery);
+            } catch (e) {
+                noteRecallError(e);
+            }
+        }
         try {
             worldInfoContext = await buildWorldInfoContext(context, selectedChat, userQuestion, tokenBudget);
         } catch (e) {
@@ -1132,8 +1225,14 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
         }
     }
 
-    function buildPromptData(chatMessages, previousScratchpadMessages) {
-        const changeNotice = contextChangeNotice(capture, chatMessages.map(message => message.scratchPadContextEntry), previous);
+    // Main-chat messages the model reads in this request, for change tracking.
+    // A recalled summary doesn't count: the message itself wasn't sent.
+    const getContextEntries = (chatMessages, recalledMessages) => [...chatMessages, ...recalledMessages.filter(message => !message.scratchPadSummary)]
+        .map(message => message.scratchPadContextEntry);
+
+    function buildPromptData(chatMessages, previousScratchpadMessages, recalledMessages) {
+        const changeNotice = contextChangeNotice(capture, getContextEntries(chatMessages, recalledMessages), previous);
+        const recalledContext = recalledMessages.length ? `${RECALL_NOTE}\n\n${formatChatHistory(recalledMessages, userName)}` : '';
         // Multi-message format: return structured messages array
         if (globalSettings.useMultiMessageFormat) {
             const messages = [];
@@ -1157,6 +1256,10 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
                 messages.push({ role: 'system', content: `Story summary:\n\n${summaryContext}` });
             }
 
+            if (recalledContext) {
+                messages.push({ role: 'system', content: `Recalled roleplay messages:\n\n${recalledContext}` });
+            }
+
             if (chatMessages.length > 0) {
                 const chatHistory = formatChatHistory(chatMessages, userName);
                 if (chatHistory) {
@@ -1175,7 +1278,7 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
             }
 
             // Current user question
-            messages.push({ role: 'user', content: `${changeNotice}\n\n--- USER QUESTION ---\n\n${userQuestion}` });
+            messages.push({ role: 'user', content: `${changeNotice}\n\n${QUESTION_HEADING}\n\n${userQuestion}` });
 
             return { systemPrompt, messages };
         }
@@ -1194,6 +1297,7 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
         addSection('WORLD INFO', worldInfoContext);
         appendAuthorsNoteToPromptParts(parts, settings.includeAuthorsNote, authorsNote);
         addSection('STORY SUMMARY', summaryContext);
+        addSection('RECALLED ROLEPLAY MESSAGES', recalledContext);
         addSection('ROLEPLAY CHAT HISTORY', formatChatHistory(chatMessages, userName));
 
         if (swipeContext) {
@@ -1205,7 +1309,7 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
 
         // User question
         parts.push(changeNotice);
-        parts.push('--- USER QUESTION ---');
+        parts.push(QUESTION_HEADING);
         parts.push(userQuestion);
 
         return {
@@ -1214,35 +1318,105 @@ async function buildPrompt(userQuestion, thread, isFirstMessage = false, profile
         };
     }
 
-    let promptData = buildPromptData(selectedChat, scratchpadMessages);
-    let tokenCount = await countPromptTokens(promptDataToTokenText(promptData));
+    // Assemble the prompt after cutting some items: the oldest history first,
+    // then, once no history is left to cut, the least relevant recalled messages.
+    let relatedMessages = [];
+    let recallLimit = 0;
+    const historyCuts = scratchpadMessages.length + selectedChat.filter(message => !message.scratchPadRequired).length;
+    const assemble = async cuts => {
+        const chatMessages = selectedChat.slice();
+        const threadMessages = scratchpadMessages.slice();
+        for (let i = 0; i < cuts && removeOldestVariableContext(chatMessages, threadMessages); i++);
 
-    if (tokenBudget) {
-        while (tokenCount > tokenBudget && removeOldestVariableContext(selectedChat, scratchpadMessages)) {
-            promptData = buildPromptData(selectedChat, scratchpadMessages);
-            tokenCount = await countPromptTokens(promptDataToTokenText(promptData));
-        }
+        const sent = new Set(chatMessages.map(message => message.scratchPadMessageNumber));
+        const recalledMessages = relatedMessages
+            .filter(related => !related.numbers.some(number => sent.has(number)))
+            .slice(0, Math.max(0, recallLimit - Math.max(0, cuts - historyCuts)))
+            .map(related => related.message)
+            .sort((a, b) => a.scratchPadMessageNumber - b.scratchPadMessageNumber);
+        const promptData = buildPromptData(chatMessages, threadMessages, recalledMessages);
+        const tokenCount = await countPromptTokens(promptDataToTokenText(promptData));
+        return { promptData, tokenCount, chatMessages, threadMessages, recalledMessages, fits: !tokenBudget || tokenCount <= tokenBudget };
+    };
 
-        if (tokenCount > tokenBudget && swipeContext) {
-            throw new Error('The requested swipe context exceeds the available prompt budget. Choose one message role, reduce other context, or use a larger context window.');
-        }
+    let result = await assemble(0);
 
-        const removedContextItems = (initialChatCount - selectedChat.length) + (initialThreadCount - scratchpadMessages.length);
-        if (removedContextItems > 0) {
-            console.info(`[ScratchPad] Trimmed ${removedContextItems} context item(s) to fit ${tokenCount}/${tokenBudget} prompt tokens.`);
-        } else if (tokenCount > tokenBudget) {
-            console.warn(`[ScratchPad] Fixed prompt context exceeds the configured token budget (${tokenCount}/${tokenBudget}).`);
+    // Recall can only add something when part of the chat is missing
+    const visibleCount = (settings.includeHiddenMessages ? (chat || []).filter(Boolean) : filterHiddenMessages(chat)).length;
+    if (recallQuery && (selectedChat.length < visibleCount || !result.fits)) {
+        try {
+            recallLimit = getRecallLimit(context);
+            relatedMessages = await prepareRelatedMessages(
+                await findRelatedMessages(context, recallQuery, { excludedCount: selectedChat.length, includeHidden: settings.includeHiddenMessages }));
+            if (relatedMessages.length) result = await assemble(0);
+        } catch (e) {
+            relatedMessages = [];
+            noteRecallError(e);
         }
     }
 
+    if (!result.fits) {
+        // Token counts are slow on long chats, so search for the smallest cut
+        // that fits instead of recounting after every dropped message.
+        let tooFew = 0;
+        let enough = historyCuts + recallLimit;
+        result = await assemble(enough);
+        while (result.fits && enough - tooFew > 1) {
+            const middle = Math.floor((tooFew + enough) / 2);
+            const attempt = await assemble(middle);
+            if (attempt.fits) {
+                result = attempt;
+                enough = middle;
+            } else {
+                tooFew = middle;
+            }
+        }
+
+        if (!result.fits && swipeContext) {
+            throw new Error('The requested swipe context exceeds the available prompt budget. Choose one message role, reduce other context, or use a larger context window.');
+        }
+
+        const removedContextItems = (initialChatCount - result.chatMessages.length) + (initialThreadCount - result.threadMessages.length);
+        if (!result.fits) {
+            console.warn(`[ScratchPad] Fixed prompt context exceeds the configured token budget (${result.tokenCount}/${tokenBudget}).`);
+        } else if (removedContextItems > 0) {
+            console.info(`[ScratchPad] Trimmed ${removedContextItems} context item(s) to fit ${result.tokenCount}/${tokenBudget} prompt tokens.`);
+        }
+    }
+
+    /** Resolve matches to the text to send, up to the most that could be needed. */
+    async function prepareRelatedMessages(matches) {
+        const prepared = [];
+        let missing = 0;
+        for (const { numbers, summary } of matches) {
+            if (missing >= recallLimit) break;
+            // Matches already in the prompt matter only if they get trimmed
+            const isSent = numbers.some(number => selectedNumbers.has(number));
+            const message = await prepareMessage(numbers[0]);
+            if (summary) {
+                message.mes = processChatText(summary, chat[numbers[0]]);
+                message.name = `${message.name || (message.is_user ? userName : 'Character')} | summary`;
+                message.scratchPadSummary = true;
+            }
+            if (!message.mes?.trim()) continue;
+            prepared.push({ numbers, message });
+            if (!isSent) missing++;
+        }
+        return prepared;
+    }
+
+    const { promptData } = result;
+    recall.messages = result.recalledMessages.length;
     promptData.stats = {
-        promptTokens: tokenCount,
+        promptTokens: result.tokenCount,
         tokenBudget: tokenBudget || null,
-        chatMessages: selectedChat.length,
-        chatMessagesTrimmed: initialChatCount - selectedChat.length,
-        threadMessagesTrimmed: initialThreadCount - scratchpadMessages.length,
+        chatMessages: result.chatMessages.length,
+        chatMessagesTrimmed: initialChatCount - result.chatMessages.length,
+        threadMessagesTrimmed: initialThreadCount - result.threadMessages.length,
+        ...(recallQuery ? { recall } : {}),
     };
-    promptData.contextTracking = await prepareContextSnapshot(capture, selectedChat.map(message => message.scratchPadContextEntry));
+    promptData.contextSize = settings.contextSizeOverride || null;
+    promptData.contextTracking = await prepareContextSnapshot(capture, getContextEntries(result.chatMessages, result.recalledMessages));
 
     return promptData;
 }

@@ -79,6 +79,25 @@ Swipe context uses the latest messages in the full main chat, even when your his
 
 The default is **Selected swipes only**, which keeps the existing behavior. Change **Extensions â†’ Scratch Pad â†’ Swipe context** to set the default for new threads and `/sp` popups. Existing threads keep their own choice.
 
+### Sending More Context in One Thread
+
+The **Context** menu at the top of a thread sets how many tokens that thread may send. Pick a size or enter a custom one; **default** goes back to the size of the thread's connection profile or, without one, SillyTavern's own setting. The choice is saved with the thread and never changes SillyTavern's context size, the connection profile, or other threads.
+
+A thread with its own size fills it with chat history, so **Maximum chat messages to include** doesn't apply to it. A history range you set still does. Space for the response is reserved out of the size you choose. Choose a size your model supports; the provider rejects prompts that are too long, and larger prompts cost more.
+
+Text Completion backends that accept a context size per request, such as Ollama, receive the thread's size too, which can make a local backend reload the model. KoboldAI Classic, Horde, and NovelAI always use SillyTavern's own size, so there a thread can go lower but not higher.
+
+### Recalling from Vector Storage
+
+When only part of the chat fits, turn on **Recall From Vector Storage** under **Context Options** to look up what's missing. Scratch Pad searches the vectors SillyTavern's Vector Storage extension has already saved for the chat, using your current question and the two before it.
+
+- **Chat messages**: Related messages that aren't already in the prompt are added in story order. If Vector Storage saved a summary of a message, the summary is sent instead. Nothing is searched when the whole chat already fits.
+- **Lorebook entries**: With **Include World Info** also on, related vectorized entries are activated along with the keyword matches. SillyTavern's entry filters and World Info budget still apply.
+
+The source, model, number of messages (**Insert#**), number of entries, and **Score threshold** come from Vector Storage's settings. The threshold really filters here; SillyTavern's own chat recall currently ignores it. Scratch Pad only searches: vectorize the chat and lorebooks in Vector Storage first. Data Bank files are not searched.
+
+The line under each reply shows how many items were recalled. If the search fails, the reply is still generated and the line says so; hover it for the reason. Each search is one embedding request to your Vector Storage source, or two when lorebooks are searched too.
+
 ### Troubleshooting Configuration and Context
 
 Use a separate command to start a diagnostic conversation:
@@ -200,7 +219,7 @@ Quick questions and custom OOC instructions live in Prompts. Open **Connection â
 
 ### Context Settings
 
-- **Chat History Limit**: Control how many messages from the main chat are included as context (default: all). Only messages that are actually sent count toward the limit.
+- **Chat History Limit**: Control how many messages from the main chat are included as context (default: all). Threads with their own context size ignore this limit. Only messages that are actually sent count toward the limit.
 - **Swipe Context**: Include alternative swipes of the latest user message, AI message, or both (default: selected swipes only)
 
 ### Content Inclusion
@@ -212,6 +231,7 @@ Quick questions and custom OOC instructions live in Prompts. Open **Connection â
 - **Include World Info**: Send the lorebook entries that the chat history and your question would activate (default: OFF). This is a dry-run scan, so it doesn't affect sticky or cooldown timers in the main chat.
 - **Include Chat Summary**: Send the latest summary from SillyTavern's Summarize extension (default: OFF)
 - **Include Hidden Messages**: Also send main-chat messages hidden from the AI, e.g. with `/hide` (default: OFF, matching what the main chat's prompt sees)
+- **Recall From Vector Storage**: Add related chat messages that aren't in the history sent, and related vectorized lorebook entries (default: OFF). See [Recalling from Vector Storage](#recalling-from-vector-storage).
 
 Global content inclusion settings are used as defaults for new Scratch Pad threads.
 Existing threads keep their own context settings, which you can change in each thread's context panel.

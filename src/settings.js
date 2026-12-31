@@ -23,6 +23,7 @@ const CONTEXT_TOGGLE_INPUTS = Object.freeze({
     sp_include_world_info: 'includeWorldInfo',
     sp_include_summary: 'includeSummary',
     sp_include_hidden_messages: 'includeHiddenMessages',
+    sp_include_vector_recall: 'includeVectorRecall',
 });
 
 const DEFAULT_SETTINGS = Object.freeze({
@@ -39,6 +40,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     includeWorldInfo: false,
     includeSummary: false,
     includeHiddenMessages: false,
+    includeVectorRecall: false,
     quickPrompts: DEFAULT_QUICK_PROMPTS,
     oocSystemPrompt: DEFAULT_OOC_PROMPT,
     useAlternativeApi: false,
@@ -839,6 +841,7 @@ export function getCurrentContextSettings() {
         includeWorldInfo: settings.includeWorldInfo,
         includeSummary: settings.includeSummary,
         includeHiddenMessages: settings.includeHiddenMessages,
+        includeVectorRecall: settings.includeVectorRecall,
         connectionProfileId: profileId,
         connectionProfile: null
     };

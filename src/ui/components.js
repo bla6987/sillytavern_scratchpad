@@ -417,6 +417,11 @@ export function formatPromptStats(stats) {
         summary += ` · trimmed ${trimmed} older message${trimmed === 1 ? '' : 's'}`;
     }
 
+    const recalled = Math.max(0, Number(stats.recall?.messages) || 0);
+    const recalledLore = Math.max(0, Number(stats.recall?.loreEntries) || 0);
+    if (recalled + recalledLore > 0) summary += ` · recalled ${recalled + recalledLore}`;
+    if (stats.recall?.error) summary += ' · recall failed';
+
     const detail = [
         `Prompt: ${tokens.toLocaleString()}${budget ? ` of ${budget.toLocaleString()}` : ''} tokens`,
         `Main chat messages sent: ${Number(stats.chatMessages) || 0}`,
@@ -426,6 +431,11 @@ export function formatPromptStats(stats) {
         if (chatTrimmed) trimmedParts.push(`${chatTrimmed} main chat`);
         if (threadTrimmed) trimmedParts.push(`${threadTrimmed} Scratch Pad`);
         detail.push(`Dropped to fit the context window: ${trimmedParts.join(', ')} message${trimmed === 1 ? '' : 's'} (oldest first)`);
+    }
+
+    if (stats.recall) {
+        detail.push(`Recalled from Vector Storage: ${recalled} chat message${recalled === 1 ? '' : 's'}, ${recalledLore} related lorebook entr${recalledLore === 1 ? 'y' : 'ies'}`);
+        if (stats.recall.error) detail.push(`Vector recall failed: ${stats.recall.error}`);
     }
 
     return { summary, detail: detail.join('\n'), trimmed };
